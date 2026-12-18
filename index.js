@@ -12,7 +12,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { Readable, Transform } = require('stream');
 const { pipeline } = require('stream/promises');
-const ver = "1.1.3";
+const ver = "1.1.4";
 // SEA builds run from the executable's folder, not the original JS folder.
 let packaged = Boolean(process.pkg);
 try {
@@ -823,8 +823,32 @@ const compareVersions = function (a, b) {
 };
 
 /**
- * Download and verify a newer launcher. PowerShell replaces the running Windows executable after it exits.
+ * Replace the launcher in the current process. Windows permits renaming many
+ * running executables, but not overwriting their mapped contents. If the rename
+ * is denied, leave the original untouched and provide a verified manual update.
  */
+const hashLauncherFile = async function (file) {
+    const hash = crypto.createHash('sha256');
+    for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+    return hash.digest('hex');
+};
+
+const installLauncher = async function (target, candidate, digest, backup) {
+    if (await hashLauncherFile(candidate) !== digest) throw new Error('Staged launcher hash mismatch');
+    // Both files are on the same volume. Never overwrite the running image.
+    fs.renameSync(target, backup);
+    try {
+        fs.renameSync(candidate, target);
+    } catch (error) {
+        try {
+            fs.renameSync(backup, target);
+        } catch (rollbackError) {
+            error.message += `; rollback failed: ${rollbackError.message}. Restore ${backup} to ${target}`;
+        }
+        throw error;
+    }
+};
+
 const updateLauncher = async function () {
     const info = await fetchRelease('Sono-Suite/Sono-Utils');
     if (compareVersions(info.tag_name, ver) <= 0) {
@@ -837,20 +861,28 @@ const updateLauncher = async function () {
     }
 
     const target = process.execPath;
-    const exact = info.assets.filter(asset => asset.name.toLowerCase() === "sono-utils.exe");
-    let asset;
-    if (exact.length === 1) {
-        asset = exact[0];
-    } else {
-        asset = selectAsset(info, { binaries: ["sono-utils.exe"] });
-    }
-    const stage = fs.mkdtempSync(path.join(workingDir, '.sono-self-update-'));
-    let scheduled = false;
-
+    const exact = info.assets.filter(asset => asset && typeof asset.name === 'string' &&
+        asset.name.toLowerCase() === 'sono-utils.exe' && asset.state !== 'new');
+    if (exact.length > 1) throw new Error('Ambiguous launcher release assets');
+    const asset = exact.length === 1 ? exact[0] : selectAsset(info, { binaries: ['sono-utils.exe'] });
+    const lockPath = path.join(workingDir, '.sono-self-update.lock');
+    let lock;
     try {
+        lock = fs.openSync(lockPath, 'wx');
+    } catch (error) {
+        if (error.code === 'EEXIST') throw new Error('Another self-update is active, or a previous update crashed. Close all launchers before removing ' + lockPath);
+        throw error;
+    }
+    let stage;
+    let preserve = false;
+    let installed = false;
+    try {
+        fs.writeFileSync(lock, String(process.pid));
+        stage = fs.mkdtempSync(path.join(workingDir, '.sono-self-update-'));
         const zip = /\.zip$/i.test(asset.name);
         const file = path.join(stage, zip ? 'launcher.zip' : 'launcher.exe');
-        await downloadAsset(asset, file, true);
+        console.log(`Downloading ${asset.name} (${info.tag_name})...`);
+        const archiveDigest = await downloadAsset(asset, file, true);
         let candidate = file;
         if (zip) {
             const extracted = path.join(stage, 'extracted');
@@ -859,67 +891,70 @@ const updateLauncher = async function () {
         }
         const fd = fs.openSync(candidate, 'r');
         try {
-            const magic = Buffer.alloc(2);
-            if (fs.readSync(fd, magic, 0, 2, 0) !== 2 || magic.toString('ascii') !== 'MZ') {
+            const header = Buffer.alloc(64);
+            if (fs.readSync(fd, header, 0, 64, 0) !== 64 || header.toString('ascii', 0, 2) !== 'MZ') {
                 throw new Error('Invalid Windows launcher binary');
             }
-        } finally { fs.closeSync(fd); }
-
-        const backup = target + '.backup-' + Date.now();
-        // A separate native process must wait for Windows to release the running EXE.
-        const command = [
-            "$ErrorActionPreference = 'Stop'",
-            'try {',
-            '  "Updater started" | Out-File -LiteralPath $env:SONO_LOG',
-            '  Wait-Process -Id ([int]$env:SONO_PARENT) -ErrorAction SilentlyContinue',
-            '  "Parent exited" | Out-File -LiteralPath $env:SONO_LOG -Append',
-            '  for ($i = 0; $i -lt 30; $i++) {',
-            '    try {',
-            '      Move-Item -LiteralPath $env:SONO_TARGET -Destination $env:SONO_BACKUP',
-            '      break',
-            '    } catch {',
-            '      if ($i -eq 29) { throw }',
-            '      Start-Sleep -Milliseconds 500',
-            '    }',
-            '  }',
-            '  "Original executable backed up" | Out-File -LiteralPath $env:SONO_LOG -Append',
-            '  try {',
-            '    Move-Item -LiteralPath $env:SONO_CANDIDATE -Destination $env:SONO_TARGET',
-            '    "New executable installed" | Out-File -LiteralPath $env:SONO_LOG -Append',
-            '    Start-Process -FilePath $env:SONO_TARGET -WorkingDirectory $env:SONO_WORKDIR',
-            '  } catch {',
-            '    if (Test-Path -LiteralPath $env:SONO_TARGET) { Remove-Item -LiteralPath $env:SONO_TARGET -Force }',
-            '    Move-Item -LiteralPath $env:SONO_BACKUP -Destination $env:SONO_TARGET',
-            '    throw',
-            '  }',
-            '  Remove-Item -LiteralPath $env:SONO_STAGE -Recurse -Force',
-            '  "Update completed" | Out-File -LiteralPath $env:SONO_LOG -Append',
-            '} catch {',
-            '  $_ | Out-File -LiteralPath $env:SONO_LOG -Append',
-            '}'
-        ].join('\n');
-        const updater = spawn('powershell.exe', [
-            '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')
-        ], {
-            detached: true, stdio: 'ignore', windowsHide: false,
-            env: {
-                ...process.env, SONO_PARENT: String(process.pid), SONO_TARGET: target,
-                SONO_CANDIDATE: candidate, SONO_BACKUP: backup, SONO_STAGE: stage,
-                SONO_WORKDIR: workingDir, SONO_LOG: path.join(workingDir, 'sono-update-error.log')
+            const pe = Buffer.alloc(6);
+            const offset = header.readUInt32LE(60);
+            if (offset < 64 || fs.readSync(fd, pe, 0, 6, offset) !== 6 || pe.readUInt32LE(0) !== 0x4550) {
+                throw new Error('Invalid PE header');
             }
-        });
-
-        await new Promise((resolve, reject) => {
-            updater.once('spawn', resolve);
-            updater.once('error', reject);
-        });
-        updater.unref();
-        scheduled = true;
-        console.log('Update verified. Restarting Sono-Utils...');
-        await new Promise(resolve => setTimeout(resolve, 3000));
-        exitLauncher();
+            const machine = pe.readUInt16LE(4);
+            const expected = { x64: 0x8664, arm64: 0xaa64, ia32: 0x14c }[process.arch];
+            if (!expected || machine !== expected) throw new Error('Launcher architecture mismatch');
+        } finally { fs.closeSync(fd); }
+        const digest = zip ? await hashLauncherFile(candidate) : archiveDigest;
+        const backup = target + '.backup-' + crypto.randomBytes(8).toString('hex');
+        preserve = true;
+        console.log('Download verified. Installing launcher...');
+        try {
+            await installLauncher(target, candidate, digest, backup);
+        } catch (error) {
+            console.error('Automatic replacement failed: ' + error.message);
+            console.log('Verified download retained at: ' + candidate);
+            console.log('Close all Sono-Utils instances before manually replacing: ' + target);
+            throw error;
+        }
+        installed = true;
+        preserve = false;
+        console.log(`Sono-Utils ${info.tag_name} installed successfully.`);
+        console.log('Previous executable retained at: ' + backup);
     } finally {
-        if (!scheduled) fs.rmSync(stage, { recursive: true, force: true });
+        try {
+            if (stage && !preserve) {
+                try { fs.rmSync(stage, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); }
+                catch (error) { console.warn('Could not remove staging directory:', error.message); }
+            }
+        } finally {
+            fs.closeSync(lock);
+            try { fs.unlinkSync(lockPath); }
+            catch (error) { console.warn('Could not remove self-update lock:', error.message); }
+        }
+    }
+    if (installed) {
+        console.log('Update installed. Starting the new launcher...');
+        if (process.stdin.isTTY) process.stdin.setRawMode(false);
+        process.stdin.pause();
+
+        try {
+            // Start-Process opens a new Windows console. Wait for the launch
+            // command to finish, not for the replacement launcher to exit.
+            const result = runPowerShell(
+                '$p = Start-Process -FilePath $env:SONO_EXE -WorkingDirectory $env:SONO_CWD -WindowStyle Normal -PassThru; ' +
+                'if ($p.WaitForExit(1500)) { throw ("Replacement launcher exited early with code " + $p.ExitCode) }; ' +
+                '[Console]::WriteLine($p.Id)',
+                { SONO_EXE: target, SONO_CWD: workingDir },
+                { encoding: 'utf8', timeout: 15000, windowsHide: false }
+            ).trim();
+            if (!/^[1-9]\d*$/.test(result)) throw new Error('Could not confirm replacement process ID');
+            console.log('New launcher started (PID: ' + result + ').');
+        } catch (error) {
+            console.error('Automatic relaunch could not be confirmed: ' + error.message);
+            console.log('The update is installed. If no new window opened, exit and open Sono-Utils manually.');
+            return;
+        }
+        exitLauncher();
     }
 };
 
