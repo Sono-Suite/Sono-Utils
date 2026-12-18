@@ -12,7 +12,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { Readable, Transform } = require('stream');
 const { pipeline } = require('stream/promises');
-const ver = "1.1.0";
+const ver = "1.1.2";
 // SEA builds run from the executable's folder, not the original JS folder.
 let packaged = Boolean(process.pkg);
 try {
@@ -870,10 +870,22 @@ const updateLauncher = async function () {
         const command = [
             "$ErrorActionPreference = 'Stop'",
             'try {',
+            '  "Updater started" | Out-File -LiteralPath $env:SONO_LOG',
             '  Wait-Process -Id ([int]$env:SONO_PARENT) -ErrorAction SilentlyContinue',
-            '  Move-Item -LiteralPath $env:SONO_TARGET -Destination $env:SONO_BACKUP',
+            '  "Parent exited" | Out-File -LiteralPath $env:SONO_LOG -Append',
+            '  for ($i = 0; $i -lt 30; $i++) {',
+            '    try {',
+            '      Move-Item -LiteralPath $env:SONO_TARGET -Destination $env:SONO_BACKUP',
+            '      break',
+            '    } catch {',
+            '      if ($i -eq 29) { throw }',
+            '      Start-Sleep -Milliseconds 500',
+            '    }',
+            '  }',
+            '  "Original executable backed up" | Out-File -LiteralPath $env:SONO_LOG -Append',
             '  try {',
             '    Move-Item -LiteralPath $env:SONO_CANDIDATE -Destination $env:SONO_TARGET',
+            '    "New executable installed" | Out-File -LiteralPath $env:SONO_LOG -Append',
             '    Start-Process -FilePath $env:SONO_TARGET -WorkingDirectory $env:SONO_WORKDIR',
             '  } catch {',
             '    if (Test-Path -LiteralPath $env:SONO_TARGET) { Remove-Item -LiteralPath $env:SONO_TARGET -Force }',
@@ -881,14 +893,15 @@ const updateLauncher = async function () {
             '    throw',
             '  }',
             '  Remove-Item -LiteralPath $env:SONO_STAGE -Recurse -Force',
+            '  "Update completed" | Out-File -LiteralPath $env:SONO_LOG -Append',
             '} catch {',
-            '  $_ | Out-File -LiteralPath $env:SONO_LOG -Encoding utf8',
+            '  $_ | Out-File -LiteralPath $env:SONO_LOG -Append',
             '}'
         ].join('\n');
         const updater = spawn('powershell.exe', [
             '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')
         ], {
-            detached: true, stdio: 'ignore', windowsHide: true,
+            detached: true, stdio: 'ignore', windowsHide: false,
             env: {
                 ...process.env, SONO_PARENT: String(process.pid), SONO_TARGET: target,
                 SONO_CANDIDATE: candidate, SONO_BACKUP: backup, SONO_STAGE: stage,
