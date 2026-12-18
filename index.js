@@ -12,7 +12,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { Readable, Transform } = require('stream');
 const { pipeline } = require('stream/promises');
-const ver = "1.1.2";
+const ver = "1.1.3";
 // SEA builds run from the executable's folder, not the original JS folder.
 let packaged = Boolean(process.pkg);
 try {
@@ -916,6 +916,7 @@ const updateLauncher = async function () {
         updater.unref();
         scheduled = true;
         console.log('Update verified. Restarting Sono-Utils...');
+        await new Promise(resolve => setTimeout(resolve, 3000));
         exitLauncher();
     } finally {
         if (!scheduled) fs.rmSync(stage, { recursive: true, force: true });
