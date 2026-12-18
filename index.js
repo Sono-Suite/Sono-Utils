@@ -12,7 +12,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { Readable, Transform } = require('stream');
 const { pipeline } = require('stream/promises');
-const ver = "1.0.3";
+const ver = "1.1.0";
 // SEA builds run from the executable's folder, not the original JS folder.
 let packaged = Boolean(process.pkg);
 try {
@@ -94,7 +94,14 @@ const ASSET_MANIFESTS = {
     'sono-server': packageManifest('Sono-Suite/Sono-Server', 'server', 'install.js'),
     'sono-overlay': packageManifest('Sono-Suite/Sono-Overlay', 'Sono-Overlay', 'sono-overlay' + ext),
     'sekai-overlay': packageManifest('Sono-Suite/Sekai-Overlay', 'Sekai-Overlay', 'sono-overlay' + ext),
-    'sono-aviutl': packageManifest('Sono-Suite/Sono-AviUtl', 'Sono-AviUtl', 'sono-aviutl.exe', true),
+    'sono-aviutl': {
+        repo: "Sono-Suite/Sono-AviUtl",
+        folder: "Sono-AviUtl",
+        binaries: ["sono-aviutl.exe"],
+        assetName: "sono-aviutl.exe",
+        archive: false,
+        windowsOnly: true
+    },
     'sono-charts': packageManifest('Sono-Suite/Sono-ChartEditor', 'Sono-Charts', 'sono-charts' + ext),
     'yt-dlp': {
         repo: 'yt-dlp/yt-dlp', folder: 'addons', binaries: ['yt-dlp' + ext],
@@ -391,7 +398,7 @@ const selectAsset = function (info, manifest) {
     const assets = [];
     for (const asset of info.assets) {
         if (asset && typeof asset.name === "string" &&
-                asset.state !== "new" && typeof asset.browser_download_url === "string") {
+            asset.state !== "new" && typeof asset.browser_download_url === "string") {
             assets.push(asset);
         }
     }
@@ -540,7 +547,7 @@ const validateArchiveEntries = function (names) {
         const normalized = entry.replace(/\\/g, '/');
         if (!normalized) continue;
         if (normalized.startsWith('/') || /:/.test(normalized)
-                || normalized.split('/').includes('..')) {
+            || normalized.split('/').includes('..')) {
             throw new Error('Unsafe archive entry: ' + entry);
         }
     }
