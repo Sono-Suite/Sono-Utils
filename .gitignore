@@ -153,3 +153,9 @@ sono-utils.exe
 addons/
 dist/
 build/
+
+# Temp
+.sono-update.lock
+.sono-versions.json
+.sono-update-backups
+.sono-stage-*

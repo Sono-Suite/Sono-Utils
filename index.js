@@ -12,7 +12,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { Readable, Transform } = require('stream');
 const { pipeline } = require('stream/promises');
-const ver = "1.1.4";
+const ver = "1.1.5";
 // SEA builds run from the executable's folder, not the original JS folder.
 let packaged = Boolean(process.pkg);
 try {
@@ -35,6 +35,7 @@ process.chdir(workingDir);
 // this is probably a bad idea
 const MENU_ITEMS = [
     'Launch Sonolus Server',
+    'Launch Sono-Renderer',
     'Launch Sono-Overlay',
     'Launch Sekai-Overlay',
     'Launch YT-DLP wrapper',
@@ -92,6 +93,18 @@ const packageManifest = function (repo, folder, binary, windowsOnly = false) {
 
 const ASSET_MANIFESTS = {
     'sono-server': packageManifest('Sono-Suite/Sono-Server', 'server', 'install.js'),
+    'sono-renderer': {
+        repo: 'Sono-Suite/Sono-Renderer',
+        folder: 'Sono-Renderer',
+        binaries: ['Sono-Renderer' + ext],
+        archive: true,
+        platforms: ['win32', 'linux'],
+        architectures: ['x64'],
+        stableOnly: true,
+        assetPattern: isWin
+            ? /^sono-renderer-.*(?:windows|win64|win-x64).*\.zip$/i
+            : /^sono-renderer-.*-linux-x86_64\.tar\.gz$/i
+    },
     'sono-overlay': packageManifest('Sono-Suite/Sono-Overlay', 'Sono-Overlay', 'sono-overlay' + ext),
     'sekai-overlay': packageManifest('Sono-Suite/Sekai-Overlay', 'Sekai-Overlay', 'sono-overlay' + ext),
     'sono-aviutl': {
@@ -248,7 +261,7 @@ const handleSelection = async function (label) {
         console.log("- This Wrapper: @Nexint");
         console.log("- Sonolus Server: @Nexint");
         console.log("- Sono-Overlay + Sekai-Overlay: @Nexint, forked from @TootieJin");
-        console.log("- Sono-Renderer (future project): Codex + @Nexint");
+        console.log("- Sono-Renderer: Codex, Antigravity, @Nexint");
         console.log("- YT-DLP: Various Coders");
         console.log("");
         console.log("The goal of this project is to provide an easy to use manual for ALL of your charting needs!");
@@ -257,6 +270,7 @@ const handleSelection = async function (label) {
         console.log("- Sono-AviUtl is under SYP-0.");
         console.log("- Sono-Overlay and Sekai-Overlay is under the AGPL");
         console.log("- YT-DLP is under the Unlicense");
+        console.log("- Sono-Renderer is released under the Unlicense. Credit is appreciated but not required.");
         console.log("- ProSeka Faithful and Sono-Server is under the Nexint TOS");
         console.log("");
         console.log("Nexint TOS is mentioned here https://nexint.ca/tos");
@@ -289,7 +303,8 @@ const handleSelection = async function (label) {
         'Launch Sono-Overlay': 'sono-overlay',
         'Launch Sekai-Overlay': 'sekai-overlay',
         'Launch Sono-AviUtl': 'sono-aviutl',
-        'Launch Sono-Charts': 'sono-charts'
+        'Launch Sono-Charts': 'sono-charts',
+        'Launch Sono-Renderer': 'sono-renderer'
     };
     const key = launches[label];
     if (key) {
@@ -337,8 +352,18 @@ const supports = function (manifest) {
     if (manifest.windowsOnly && !isWin) return false;
     if (manifest.onlyBinaries && !manifest.assetName) return false;
     if (!['win32', 'linux', 'darwin'].includes(process.platform)) return false;
+
+    if (manifest.platforms && !manifest.platforms.includes(process.platform)) {
+        return false;
+    }
+
+    if (manifest.architectures && !manifest.architectures.includes(process.arch)) {
+        return false;
+    }
+
     if (manifest.repo === 'yt-dlp/yt-dlp' && !['x64', 'arm64'].includes(process.arch)) return false;
     if (manifest.repo === 'yt-dlp/yt-dlp' && isWin && process.arch === 'arm64') return false;
+
     return true;
 };
 
@@ -413,6 +438,21 @@ const selectAsset = function (info, manifest) {
         throw new Error(`Missing release asset: ${manifest.assetName}`);
     }
 
+    // Some dependencies publish versioned platform-specific archives.
+    if (manifest.assetPattern) {
+        const matches = assets.filter(asset => {
+            return manifest.assetPattern.test(asset.name);
+        });
+
+        if (matches.length !== 1) {
+            throw new Error(
+                `Expected one matching release asset, found ${matches.length}`
+            );
+        }
+
+        return matches[0];
+    }
+
     // Otherwise, identify compatible ZIP files by name.
     let platform;
     let foreign;
@@ -474,7 +514,9 @@ const downloadAsset = async function (asset, dest, requireDigest = false) {
     if (typeof asset.digest === "string" && /^sha256:[0-9a-f]{64}$/i.test(asset.digest)) {
         expected = asset.digest.slice(7).toLowerCase();
     }
-    if (requireDigest && !expected) throw new Error('Self-update requires a SHA-256 release digest');
+    if (requireDigest && !expected) {
+        throw new Error('A SHA-256 release digest is required');
+    }
     const url = new URL(asset.browser_download_url);
     if (url.protocol !== 'https:' || url.hostname !== 'github.com') throw new Error('Unexpected release URL');
 
@@ -743,6 +785,11 @@ const verifyAssetDependency = async function (key, force = false) {
         fs.writeFileSync(lock, String(process.pid));
         console.log(`Checking ${key}...`);
         const info = await fetchRelease(manifest.repo, manifest.releaseTag);
+        if (manifest.stableOnly) {
+            if (info.prerelease || !/^v\d+\.\d+\.\d+$/.test(info.tag_name)) {
+                throw new Error('Expected a stable release for ' + key);
+            }
+        }
         const asset = selectAsset(info, manifest);
         // The tag alone is not enough: some projects reuse the same release tag.
         const identity = String(asset.digest || asset.id) + ':' + String(asset.updated_at || '');
@@ -754,16 +801,21 @@ const verifyAssetDependency = async function (key, force = false) {
 
         stage = fs.mkdtempSync(path.join(workingDir, '.sono-stage-'));
         let archiveName = "asset";
+
         if (manifest.archive) {
             if (/\.zip$/i.test(asset.name)) {
                 archiveName = "asset.zip";
-            } else {
+            } else if (/\.tar\.gz$/i.test(asset.name)) {
+                archiveName = "asset.tar.gz";
+            } else if (/\.tar\.xz$/i.test(asset.name)) {
                 archiveName = "asset.tar.xz";
+            } else {
+                throw new Error('Unsupported archive: ' + asset.name);
             }
         }
         const archive = path.join(stage, archiveName);
         console.log(`Downloading ${asset.name} (${info.tag_name})...`);
-        await downloadAsset(asset, archive);
+        await downloadAsset(asset, archive, key === 'sono-renderer');
 
         const files = prepareReleaseFiles(key, manifest, stage, archive, asset.name);
 
