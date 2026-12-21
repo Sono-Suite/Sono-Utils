@@ -61,6 +61,14 @@ To show this, Sono-Overlay is downloaded on the fly when the user runs the progr
 Please check the [Nexint TOS](https://nexint.ca/tos) when using this tool with ProSeka Faithful!
 
 ### AI Disclosure:
-Some parts of SonoUtils were coded with AI.
+Sono Utils was developed with ai assistance.
 
-I've made sure to independantly tweak and test nearly everything this program outputs.
+I've made sure to independently tweak and test nearly everything this program outputs.
+
+Several projects within Sono-Suite were developed with AI assistance, to varying degrees. Please consult each project's respective README for further information.
+
+Sono-Suite also provides access to independently developed third-party software, some of which uses AI-assisted code.
+
+Where AI usage has been publicly disclosed by the respective developers, this information may also be provided within Sono-Suite for transparency.
+
+Users who prefer not to use AI-assisted software are free to choose which utilities they install and use.
